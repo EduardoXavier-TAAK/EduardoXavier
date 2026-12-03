@@ -5,104 +5,154 @@ global with sharing class IntegrationInbound {
     global static void orderInbound() {
         Boolean hasAnyErrors = false;
         String errorMessage = '';
+        String payloadOut = '';
         List<String> externalIdList = new List<String>();
         Order orderRecord = new Order();
-
+        
         RestRequest request = RestContext.request;
         RestResponse response = RestContext.response;
-
-        String payloadIN = request.requestBody.toString();
-        String payloadOUT = response.responseBody.toString();
+        
+        String payloadIn = request.requestBody.toString();
+        Savepoint savepoint;
         
         try{
-            orderRecord = (Order) JSON.deserialize(payloadIN, Order.class);
+            Map<String, Object> orderPayload = (Map<String, Object>) JSON.deserializeUntyped(payloadIn);
             
             if (orderRecord.ExternalId__c != null) externalIdList.add(String.valueOf(orderRecord.ExternalId__c));
             
-            upsert orderRecord;
-
+            Object orderItemsValue = orderPayload.remove('OrderItems');
+            
+            if (orderItemsValue instanceof String) orderItemsValue = JSON.deserializeUntyped((String) orderItemsValue);
+            
+            orderRecord = (Order) JSON.deserialize(JSON.serialize(orderPayload), Order.class);
+            
+            savepoint = Database.setSavepoint();
+            upsert orderRecord ExternalId__c;
+            
+            insertOrderItem(orderItemsValue, orderRecord);
+            
         } catch (Exception e) {
+            if (savepoint != null) {
+                Database.rollback(savepoint);
+                orderRecord.Id = null;
+            }
+            
             hasAnyErrors = true;
             errorMessage = e.getMessage();
             System.debug('Erro ao processar o pedido => ' + e.getMessage());
         }
+        
+        Integer statusCode = hasAnyErrors ? 500 : 200;
+        response.statusCode = statusCode;
+        
+        payloadOut = JSON.serialize(new Map<String, Object>{
+            'ErrorMessage' => errorMessage,
+            'status' => hasAnyErrors ? 'Erro' : 'Sucesso',
+            'statusCode' => statusCode
+        });
+        
+        response.responseBody = Blob.valueOf(payloadOut);
+        response.addHeader('Content-Type', 'application/json');
+        
+        if (orderRecord.Id != null) {
+            List<IntegrationLog__c> relatedLogs = [
+                SELECT Id
+                FROM IntegrationLog__c
+                WHERE Order__c = :orderRecord.Id
+                ORDER BY CreatedDate DESC
+                LIMIT 2
+            ];
+            
+            if (relatedLogs.size() > 1) delete relatedLogs[0];
+        
+        }
+        
+        String sPayloadOut = JSON.serialize(payloadOut);
 
         IntegrationLog.createLog(
-                'Order',
-                externalIdList,
-                'IN',
-                payloadIN,
-                payloadOUT,
-                errorMessage,
-                request.requestURI,
-                response.statusCode,
-                hasAnyErrors,
-                false,
-                orderRecord.Id
+            'Order'  + ' - ' + System.now().format('yyyy-MM-dd HH:mm:ss'),
+            externalIdList,
+            'Inbound',
+            payloadIn,
+            sPayloadOut,
+            errorMessage,
+            request.requestURI,
+            response.statusCode,
+            hasAnyErrors,
+            false,
+            orderRecord.Id
         );
         
     }
-
- /*   private static void insertDetails(String exAcc, String exAddress, String exPayment, String exPricebook){
-        Http http = new Http();
-        HttpRequest request = new HttpRequest();
-
-        String URL = 'https://resilient-badger-nr022u-dev-ed.trailblaze.my.salesforce.com';
-        String URI = '/services/data/v68.0/composite';
-
-        request.setEndpoint(URL + URI);
+    
+    private static void insertOrderItem(Object orderItemListValue, Order orderRecord) {
         
-        String token = AcessToken.getAcessToken(2);
-        request.setHeader('Authorization', 'Bearer ' + token);
-
-        request.setMethod('POST');
-        request.setHeader('Content-Type', 'application/json');
+        List<OrderItem> orderItemsFinal = new List<OrderItem>();
         
-        String payload = JSON.serialize(new Map<String, Object>{
-            'allOrNone' => true,
-            'compositeRequest' => new List<Object>{
-                new Map<String, Object>{
-                    'method' => 'GET',
-                    'url' => URL + '/services/data/v68.0/sobjects/Account/ExternalId__c/' + exAcc,
-                    'referenceId' => 'refAccount'
-                },        
-                new Map<String, Object>{
-                    'method' => 'GET',
-                    'url' => URL + '/services/data/v68.0/sobjects/Address__c/ExternalId__c/' + exAddress,
-                    'referenceId' => 'refAddress'
-                },
-                new Map<String, Object>{
-                    'method' => 'GET',
-                    'url' => URL + '/services/data/v68.0/sobjects/Payment_Method__c/ExternalId__c/' + exPayment,
-                    'referenceId' => 'refPayment'
-                },
-                new Map<String, Object>{
-                    'method' => 'GET',
-                    'url' => URL + '/services/data/v68.0/sobjects/Pricebook2/ExternalId__c/' + exPricebook,
-                    'referenceId' => 'refPricebook'
+        if (orderItemListValue instanceof List<Object>) {
+            
+            for (Object orderItemValue : (List<Object>) orderItemListValue) {
+                
+                Map<String, Object> orderItemMap = (Map<String, Object>) orderItemValue;
+                
+                if (orderItemMap.containsKey('OrderItem')) {
+                    Object sortedItem = orderItemMap.get('OrderItem');
+                    orderItemMap = (Map<String, Object>) sortedItem;
+                } else {
+                    throw new InboundException('Requisição sem produtos!');
                 }
+                
+                Object externalIdValue = orderItemMap.get('ExternalId__c');
+                Object quantityValue = orderItemMap.get('Quantity');
+                
+                Decimal itemQuantity = (Decimal) quantityValue;
+                
+                String itemExternalId = String.valueOf(externalIdValue);
+                
+                List<OrderItem> orderItems = [
+                    SELECT Product2Id, ListPrice
+                    FROM OrderItem
+                    WHERE ExternalId__c = :itemExternalId
+                    LIMIT 1 
+                ];
+
+                if(orderItems.isEmpty()) throw new InboundException('Refêrencia de Produto não encontrada!');
+                
+                Order orderPricebook = [
+                    SELECT Pricebook2Id
+                    FROM Order
+                    WHERE Id = :orderRecord.Id
+                ];
+                
+                if(orderPricebook == null) throw new InboundException('Pedido sem Pricebook disponivel!');
+                
+                OrderItem sourceItem = orderItems[0];
+                List<PricebookEntry> entries = [
+                    SELECT Id
+                    FROM PricebookEntry
+                    WHERE Product2Id = :sourceItem.Product2Id
+                    AND Pricebook2Id = :orderPricebook.Pricebook2Id
+                    AND IsActive = true
+                    LIMIT 1
+                ];
+
+                if(entries.isEmpty()) throw new InboundException('Sem PricebookEntrys disponiveis para esse produto/pedido!');
+                
+                OrderItem copiedItem = new OrderItem(
+                    ExternalId__c = String.valueOf(orderRecord.ExternalId__c) + '-' + itemExternalId,
+                    OrderId = orderRecord.Id,
+                    PricebookEntryId = entries[0].Id,
+                    Quantity = itemQuantity,
+                    UnitPrice = sourceItem.ListPrice
+                );
+                
+                orderItemsFinal.add(copiedItem);
             }
-        });
-
-        request.setBody(payload);
-
-        HttpResponse response = http.send(request);
-
-        System.debug(response + response.getBody());
-       
-        Map<String, Object> results = (Map<String, Object>) JSON.deserializeUntyped(response.getBody());
-        List<Object> records = results.get('records');
-
-        Account acc = (Account) records[0];
-        Account_Address__c address = (Account_Address__c) records[1];
-        Payment_Condition__c pay = (Payment_Condition__c) records[2];
-        Pricebook2 price = (Pricebook2) records[3];
-
-       insert acc;
-       insert address;
-       insert pay;
-       insert price;
-
-    } */
+        }
+        
+        upsert orderItemsFinal ExternalId__c;
+    }
+    
+    private class InboundException extends Exception {}
     
 }
